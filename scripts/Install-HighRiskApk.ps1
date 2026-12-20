@@ -5,7 +5,8 @@
     [string]$Serial = "",                 # 多设备时指定序列号
     [string]$ToolsDir = "$env:LOCALAPPDATA\ChatboxApkTools",
     [switch]$SkipResign,                  # 不重签名，直接用原 APK 安装
-    [switch]$KeepAirplane                 # 安装后不恢复飞行模式
+    [switch]$KeepAirplane,                # 安装后不恢复飞行模式
+    [switch]$Uninstall                    # 已安装版本签名不一致时，先卸载旧版再装（会丢失应用数据）
 )
 
 $ErrorActionPreference = 'Continue'   # 不能用 Stop：adb/uiautomator 的 stderr 警告会被当成终止错误
@@ -18,6 +19,9 @@ function Fail([string]$msg) { Write-Host "`n[失败] $msg" -ForegroundColor Red;
 # ---------------------------------------------------------------- tools
 $script:adbExe = Join-Path $ToolsDir "platform-tools\adb.exe"
 $script:signerJar = Join-Path $ToolsDir "uber-apk-signer.jar"
+$script:keystore = Join-Path $ToolsDir "debug.keystore"   # 固定使用的调试密钥（从 uber-apk-signer 内置密钥提取）
+$script:ksAlias = "androiddebugkey"
+$script:ksPass = "android"
 
 function Find-Java {
     if (Test-Path (Join-Path $ToolsDir "jre")) {
@@ -52,6 +56,18 @@ function Ensure-Tools {
         Write-Step "下载签名工具 (uber-apk-signer)"
         & curl.exe -s -L -o $script:signerJar "https://github.com/patrickfav/uber-apk-signer/releases/download/v1.3.0/uber-apk-signer-1.3.0.jar"
         if (-not (Test-Path $script:signerJar) -or (Get-Item $script:signerJar).Length -lt 1000000) { Fail "uber-apk-signer 下载失败" }
+    }
+
+    # 固定签名密钥：从 uber-apk-signer 内置 debug.keystore 提取到工具目录，
+    # 之后每次签名都用它 —— 同一把密钥 = 后续更新可以覆盖安装（数据保留）。
+    if (-not (Test-Path $script:keystore)) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $z = [System.IO.Compression.ZipFile]::OpenRead($script:signerJar)
+        try {
+            $e = $z.GetEntry('debug.keystore')
+            if ($e) { [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $script:keystore, $true) }
+        } finally { $z.Dispose() }
+        if (-not (Test-Path $script:keystore)) { Fail "无法从 uber-apk-signer 提取 debug.keystore" }
     }
 }
 
@@ -95,6 +111,34 @@ function Invoke-AcceptDialog {
     return $false
 }
 
+# 执行一次 adb install（后台运行 + 轮询点击确认框），返回 adb 输出文本
+function Invoke-InstallFlow {
+    param([string]$apkFile)
+    $tmpOut = [IO.Path]::GetTempFileName()
+    $tmpErr = [IO.Path]::GetTempFileName()
+    $argList = @()
+    if ($Serial) { $argList += @('-s', $Serial) }
+    $argList += @('install', '-r', '-d', ('"' + $apkFile + '"'))
+    $proc = Start-Process -FilePath $script:adbExe -ArgumentList $argList -PassThru -WindowStyle Hidden -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
+
+    $deadline = (Get-Date).AddSeconds(150)
+    $script:taps = 0
+    while ((Get-Date) -lt $deadline) {
+        if ($proc.HasExited) { break }
+        if (Invoke-AcceptDialog) { $script:taps++; Start-Sleep -Seconds 2; continue }
+        Start-Sleep -Milliseconds 1200
+    }
+    if (-not $proc.HasExited) { $proc.WaitForExit(15000) | Out-Null }
+    if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+
+    $out = ""
+    if (Test-Path $tmpOut) { $out += (Get-Content $tmpOut -Raw -Encoding UTF8) }
+    if (Test-Path $tmpErr) { $out += "`n" + (Get-Content $tmpErr -Raw -Encoding UTF8) }
+    Remove-Item $tmpOut, $tmpErr -Force -ErrorAction SilentlyContinue
+    Invoke-Adb @('shell', 'rm', '-f', '/sdcard/_chatbox_ui.xml') | Out-Null
+    return $out
+}
+
 # ---------------------------------------------------------------- main
 Ensure-Tools
 
@@ -117,18 +161,20 @@ if (-not (Test-Path $localApk)) { Fail "找不到 APK 文件: $localApk" }
 $localApk = (Resolve-Path $localApk).Path
 Write-Info ("APK: {0} ({1:N1} MB)" -f $localApk, ((Get-Item $localApk).Length / 1MB))
 
-# 2. 重签名
+# 2. 重签名（固定调试密钥：新装可绕过缓存判定，后续更新同签名可覆盖安装）
 $installApk = $localApk
 if (-not $SkipResign) {
-    Write-Step "用调试密钥重签名 APK（让系统缓存的『高危』判定对不上）"
+    Write-Step "用固定调试密钥重签名 APK（同一把密钥，后续更新可覆盖安装）"
     $outDir = Join-Path $env:TEMP ("apk_resign_" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
     $java = Find-Java
-    $log = & $java -jar $script:signerJar -a $localApk -o $outDir --allowResign 2>&1 | Out-String
-    $signed = Get-ChildItem $outDir -Filter "*-debugSigned.apk" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $log = & $java -jar $script:signerJar -a $localApk -o $outDir --allowResign --ks $script:keystore --ksAlias $script:ksAlias --ksPass $script:ksPass --ksKeyPass $script:ksPass 2>&1 | Out-String
+    $signed = Get-ChildItem $outDir -Filter "*.apk" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'signed\.apk$' } | Select-Object -First 1
     if (-not $signed) { Write-Host $log; Fail "重签名失败" }
     $installApk = $signed.FullName
     Write-Info ("已签名: {0}" -f $signed.Name)
+    $cert = [regex]::Match($log, 'SHA256:\s*([0-9a-fA-F]{64})')
+    if ($cert.Success) { Write-Info ("签名证书 SHA256: {0}" -f $cert.Groups[1].Value) }
 }
 
 # 3. 飞行模式
@@ -146,33 +192,23 @@ if ($prevAirplane -ne '1') {
     Write-Info "飞行模式已经是开启状态"
 }
 
-# 4. 后台 adb install，同时轮询界面点「继续安装」
+# 4. 安装（自动点击「继续安装」）
 Write-Step "安装中（自动点击手机上的『继续安装』按钮）"
-$tmpOut = [IO.Path]::GetTempFileName()
-$tmpErr = [IO.Path]::GetTempFileName()
-$argList = @()
-if ($Serial) { $argList += @('-s', $Serial) }
-$argList += @('install', '-r', ('"' + $installApk + '"'))
-$proc = Start-Process -FilePath $script:adbExe -ArgumentList $argList -PassThru -WindowStyle Hidden -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
+$out = Invoke-InstallFlow $installApk
+$mismatch = ($out -match 'signatures do not match|INSTALL_FAILED_UPDATE_INCOMPATIBLE')
 
-$deadline = (Get-Date).AddSeconds(150)
-$taps = 0
-while ((Get-Date) -lt $deadline) {
-    if ($proc.HasExited) { break }
-    if (Invoke-AcceptDialog) { $taps++; Start-Sleep -Seconds 2; continue }
-    Start-Sleep -Milliseconds 1200
+# 4b. 签名不一致（已安装的是官方原签名版本）：按需卸载后重装
+if ($mismatch -and $Uninstall) {
+    $pkg = [regex]::Match($out, '([A-Za-z][A-Za-z0-9_.]+)\s+signatures do not match').Groups[1].Value
+    if ($pkg) {
+        Write-Step "签名不一致，按 -Uninstall 卸载旧版 $pkg 后重装（应用数据将丢失）"
+        $un = Invoke-Adb @('uninstall', $pkg)
+        Write-Info $un
+        Start-Sleep -Seconds 1
+        $out = Invoke-InstallFlow $installApk
+        $mismatch = ($out -match 'signatures do not match|INSTALL_FAILED_UPDATE_INCOMPATIBLE')
+    }
 }
-if (-not $proc.HasExited) {
-    # 再给几秒让安装收尾
-    $proc.WaitForExit(15000) | Out-Null
-}
-if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
-
-$out = ""
-if (Test-Path $tmpOut) { $out += (Get-Content $tmpOut -Raw -Encoding UTF8) }
-if (Test-Path $tmpErr) { $out += "`n" + (Get-Content $tmpErr -Raw -Encoding UTF8) }
-Remove-Item $tmpOut, $tmpErr -Force -ErrorAction SilentlyContinue
-Invoke-Adb @('shell', 'rm', '-f', '/sdcard/_chatbox_ui.xml') | Out-Null
 
 # 5. 恢复飞行模式
 if ($prevAirplane -ne '1' -and -not $KeepAirplane) {
@@ -183,10 +219,15 @@ if ($prevAirplane -ne '1' -and -not $KeepAirplane) {
 Write-Host "`n--- adb install 输出 ---" -ForegroundColor DarkGray
 Write-Host ($out.Trim())
 if ($out -match 'Success') {
-    Write-Host "`n[成功] 安装完成（自动点击按钮 $taps 次）" -ForegroundColor Green
+    Write-Host "`n[成功] 安装完成（自动点击按钮 $script:taps 次）" -ForegroundColor Green
     exit 0
-} else {
-    Write-Host "`n[失败] 安装未成功，请查看上面的输出或手机当前界面" -ForegroundColor Red
-    Write-Host ("当前界面: " + (Get-TopActivity))
+}
+if ($mismatch) {
+    Write-Host "`n[失败] 已安装的是不同签名的版本（通常是官方原签名版），无法覆盖安装。" -ForegroundColor Red
+    Write-Host "  方案1：加 -Uninstall 重新运行（会卸载旧版，丢失应用数据）"
+    Write-Host "  方案2：在手机上手动卸载旧版后重新运行本脚本"
     exit 1
 }
+Write-Host "`n[失败] 安装未成功，请查看上面的输出或手机当前界面" -ForegroundColor Red
+Write-Host ("当前界面: " + (Get-TopActivity))
+exit 1
