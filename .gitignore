@@ -1,0 +1,8 @@
+*.apk
+*.zip
+*.jar
+platform-tools/
+jre/
+signed_out/
+installer_x/
+*.log
